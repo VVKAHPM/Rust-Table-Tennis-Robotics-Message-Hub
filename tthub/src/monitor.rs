@@ -1,6 +1,7 @@
 use crate::message::{
     BallState, MessageEnvelope, MessagePayload, PredictBallState, RobotCommand, RobotState, now_ms,
 };
+use crate::motion::RobotMotion;
 use crate::net::{connect_sub, recv_message};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ pub fn run_monitor(
     predict_state_endpoint: &str,
     robot_state_endpoint: &str,
     command_endpoint: &str,
+    motion_endpoint: &str,
 ) -> anyhow::Result<()> {
     let context = zmq::Context::new();
     let socket = connect_sub(
@@ -50,6 +52,7 @@ pub fn run_monitor(
             predict_state_endpoint,
             robot_state_endpoint,
             command_endpoint,
+            motion_endpoint,
         ],
     )?;
 
@@ -58,6 +61,7 @@ pub fn run_monitor(
     let mut last_robot: Option<RobotState> = None;
     let mut last_prediction: Option<PredictBallState> = None;
     let mut last_command: Option<RobotCommand> = None;
+    let mut last_motion: Option<RobotMotion> = None;
     let mut last_print = Instant::now();
 
     loop {
@@ -81,6 +85,9 @@ pub fn run_monitor(
             MessagePayload::RobotCommand(command) => {
                 last_command = Some(command.clone());
             }
+            MessagePayload::RobotMotion(motion) => {
+                last_motion = Some(motion.clone());
+            }
         }
 
         if last_print.elapsed() >= Duration::from_secs(1) {
@@ -90,6 +97,7 @@ pub fn run_monitor(
                 &last_robot,
                 &last_prediction,
                 &last_command,
+                &last_motion,
             );
             last_print = Instant::now();
         }
@@ -102,6 +110,7 @@ fn print_snapshot(
     last_robot: &Option<RobotState>,
     last_prediction: &Option<PredictBallState>,
     last_command: &Option<RobotCommand>,
+    last_motion: &Option<RobotMotion>,
 ) {
     let current_time_ms = now_ms();
     println!();
@@ -152,8 +161,16 @@ fn print_snapshot(
 
     if let Some(robot) = last_robot {
         println!(
-            "last robot: pos=({:.3}, {:.3}, {:.3})",
-            robot.position.x, robot.position.y, robot.position.z
+            "last robot: pos=({:.3}, {:.3}, {:.3}) vel=({:.3},{:.3},{:.3} norm=({:.3},{:.3},{:.3})",
+            robot.paddle_position.x,
+            robot.paddle_position.y,
+            robot.paddle_position.z,
+            robot.paddle_velocity.x,
+            robot.paddle_velocity.y,
+            robot.paddle_velocity.z,
+            robot.paddle_normal.x,
+            robot.paddle_normal.y,
+            robot.paddle_normal.z
         );
     }
 
@@ -180,6 +197,22 @@ fn print_snapshot(
             command.target_velocity.x,
             command.target_velocity.y,
             command.target_velocity.z
+        );
+    }
+
+    if let Some(motion) = last_motion
+        && let Some(last_waypoint) = motion.waypoints.last()
+    {
+        println!(
+            "last motion: {:?} waypoints={} final=({:.3}, {:.3}, {:.3}) final_v=({:.3}, {:.3}, {:.3})",
+            motion.action,
+            motion.waypoints.len(),
+            last_waypoint.position.x,
+            last_waypoint.position.y,
+            last_waypoint.position.z,
+            last_waypoint.velocity.x,
+            last_waypoint.velocity.y,
+            last_waypoint.velocity.z
         );
     }
 }

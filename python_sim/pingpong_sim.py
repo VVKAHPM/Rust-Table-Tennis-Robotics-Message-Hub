@@ -3,7 +3,7 @@
 This first version keeps the simulation intentionally small:
 - a table, a ball, and a simplified rackets-as-sites setup
 - ZMQ PUB for `ball/state` and `robot/state`
-- optional ZMQ SUB for `robot/command`
+- optional ZMQ SUB for `robot/motion`
 
 The goal is to provide a stable Python side that Rust can subscribe to
 without committing to a full arm-IK or URDF integration yet.
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -30,6 +31,7 @@ except ModuleNotFoundError:  # pragma: no cover - depends on local Python env
 DEFAULT_ENDPOINT_BALL = "tcp://127.0.0.1:5566"
 DEFAULT_ENDPOINT_ROBOT = "tcp://127.0.0.1:5567"
 DEFAULT_ENDPOINT_COMMAND = "tcp://127.0.0.1:5568"
+DEFAULT_ENDPOINT_MOTION = "tcp://127.0.0.1:5570"
 SCRIPT_DIR = Path(__file__).resolve().parent
 PADDLE_MESH_DIR = (SCRIPT_DIR / "assets" / "g1_paddle").as_posix()
 PADDLE_HALF_EXTENTS = np.array([0.08, 0.01, 0.08], dtype=np.float64)
@@ -44,6 +46,13 @@ PADDLE_VELOCITY_GAIN = 1.0
 PADDLE_MIN_OUT_SPEED_X = 1.5
 PADDLE_SEPARATION = 0.035
 PADDLE_RELEASE_DISTANCE = 0.24
+TABLE_TOP_Z = 0.80
+TABLE_HALF_LENGTH_X = 1.37
+TABLE_HALF_WIDTH_Y = 0.76
+GRAVITY = 9.81
+RESET_SAMPLE_ATTEMPTS = 100
+TRAIL_LENGTH = 80
+TRAIL_RADIUS = 0.012
 
 
 @dataclass
@@ -64,7 +73,9 @@ class BallState:
 
 @dataclass
 class RobotState:
-    position: Vec3
+    paddle_position: Vec3
+    paddle_velocity: Vec3
+    paddle_normal: Vec3
 
 
 @dataclass
@@ -84,9 +95,31 @@ class ServeConfig:
 
 
 @dataclass
-class PaddleCommand:
-    target_pos: np.ndarray
-    target_velocity: np.ndarray
+class PaddleTarget:
+    position: np.ndarray
+    velocity: np.ndarray
+    normal: np.ndarray
+
+
+@dataclass
+class PaddleWaypoint:
+    position: np.ndarray
+    velocity: np.ndarray
+    normal: np.ndarray
+    timestamp_ms: int
+
+
+@dataclass
+class PaddleMotion:
+    action: str
+    waypoints: list[PaddleWaypoint]
+
+
+@dataclass
+class ReturnStats:
+    serves: int = 0
+    paddle_hits: int = 0
+    successful_returns: int = 0
 
 
 def now_ms() -> int:
@@ -141,29 +174,54 @@ def sample_ball_reset(rng: np.random.Generator, cfg: ServeConfig) -> tuple[np.nd
         vel = np.array([5.5, 0.2, 1.0], dtype=np.float64)
         return pos, vel
 
-    pos = np.array(
-        [
-            cfg.reset_x,
-            rng.uniform(cfg.reset_y_min, cfg.reset_y_max),
-            cfg.reset_z,
-        ],
+    for _ in range(RESET_SAMPLE_ATTEMPTS):
+        pos = np.array(
+            [
+                cfg.reset_x,
+                rng.uniform(cfg.reset_y_min, cfg.reset_y_max),
+                cfg.reset_z,
+            ],
+            dtype=np.float64,
+        )
+        vel = np.array(
+            [
+                rng.uniform(cfg.speed_x_min, cfg.speed_x_max),
+                rng.uniform(cfg.speed_y_min, cfg.speed_y_max),
+                rng.uniform(cfg.speed_z_min, cfg.speed_z_max),
+            ],
+            dtype=np.float64,
+        )
+        if will_bounce_on_table(pos, vel):
+            return pos, vel
+
+    return np.array([cfg.reset_x, 0.0, cfg.reset_z], dtype=np.float64), np.array(
+        [5.5, 0.0, 0.8],
         dtype=np.float64,
     )
-    vel = np.array(
-        [
-            rng.uniform(cfg.speed_x_min, cfg.speed_x_max),
-            rng.uniform(cfg.speed_y_min, cfg.speed_y_max),
-            rng.uniform(cfg.speed_z_min, cfg.speed_z_max),
-        ],
-        dtype=np.float64,
-    )
-    return pos, vel
 
 
 def reset_ball(data: mujoco.MjData, rng: np.random.Generator, cfg: ServeConfig) -> None:
     pos, vel = sample_ball_reset(rng, cfg)
     data.qpos[:7] = np.array([pos[0], pos[1], pos[2], 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
     data.qvel[:6] = np.array([vel[0], vel[1], vel[2], 0.0, 0.0, 0.0], dtype=np.float64)
+
+
+def will_bounce_on_table(pos: np.ndarray, vel: np.ndarray) -> bool:
+    dz = float(pos[2] - TABLE_TOP_Z)
+    if dz <= 0.0:
+        return False
+
+    discriminant = float(vel[2] * vel[2] + 2.0 * GRAVITY * dz)
+    if discriminant < 0.0:
+        return False
+
+    time_to_table = float((vel[2] + np.sqrt(discriminant)) / GRAVITY)
+    if time_to_table <= 0.0:
+        return False
+
+    bounce_x = float(pos[0] + vel[0] * time_to_table)
+    bounce_y = float(pos[1] + vel[1] * time_to_table)
+    return abs(bounce_x) <= TABLE_HALF_LENGTH_X and abs(bounce_y) <= TABLE_HALF_WIDTH_Y
 
 
 def make_context():
@@ -176,13 +234,14 @@ def publish_json(socket: zmq.Socket, data: dict) -> None:
     socket.send_string(json.dumps(data, ensure_ascii=True))
 
 
-def read_command(socket: zmq.Socket) -> Optional[dict]:
+def read_latest_json(socket: zmq.Socket) -> Optional[dict]:
+    latest = None
     try:
-        if socket.poll(timeout=0):
-            return json.loads(socket.recv_string(flags=zmq.NOBLOCK))
+        while socket.poll(timeout=0):
+            latest = json.loads(socket.recv_string(flags=zmq.NOBLOCK))
     except zmq.Again:
-        return None
-    return None
+        pass
+    return latest
 
 
 def clamp(v: np.ndarray, limit: float) -> np.ndarray:
@@ -223,13 +282,20 @@ def quat_wxyz_from_rotation_matrix(rot: np.ndarray) -> np.ndarray:
     return quat
 
 
-def paddle_fixed_quat_wxyz() -> np.ndarray:
-    # Rotate 90 degrees around Z so the paddle's local +Y faces world -X.
-    x_axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    y_axis = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
-    z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    rot = np.column_stack((x_axis, y_axis, z_axis))
-    return quat_wxyz_from_rotation_matrix(rot)
+def paddle_rotation_matrix_from_normal(normal: np.ndarray) -> np.ndarray:
+    y_axis = normalize_or_default(normal, np.array([-1.0, 0.0, 0.0], dtype=np.float64))
+    z_hint = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if abs(float(np.dot(y_axis, z_hint))) > 0.95:
+        z_hint = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    x_axis = np.cross(y_axis, z_hint)
+    x_axis = normalize_or_default(x_axis, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+    z_axis = np.cross(x_axis, y_axis)
+    z_axis = normalize_or_default(z_axis, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    return np.column_stack((x_axis, y_axis, z_axis))
+
+
+def paddle_body_pos_from_center(center_pos: np.ndarray, normal: np.ndarray) -> np.ndarray:
+    return center_pos - paddle_rotation_matrix_from_normal(normal) @ PADDLE_CENTER_OFFSET
 
 
 def configure_viewer(viewer) -> None:
@@ -239,6 +305,33 @@ def configure_viewer(viewer) -> None:
     viewer.cam.elevation = -18.0
 
 
+def draw_ball_trail(viewer, trail: deque[np.ndarray]) -> None:
+    scene = viewer.user_scn
+    scene.ngeom = 0
+    if not trail:
+        return
+
+    mat = np.eye(3, dtype=np.float64).reshape(9)
+    count = len(trail)
+    max_geoms = len(scene.geoms)
+    for idx, pos in enumerate(trail):
+        if scene.ngeom >= max_geoms:
+            break
+        alpha = 0.08 + 0.42 * (idx + 1) / count
+        radius = TRAIL_RADIUS * (0.55 + 0.45 * (idx + 1) / count)
+        rgba = np.array([1.0, 0.58, 0.08, alpha], dtype=np.float32)
+        size = np.array([radius, 0.0, 0.0], dtype=np.float64)
+        mujoco.mjv_initGeom(
+            scene.geoms[scene.ngeom],
+            mujoco.mjtGeom.mjGEOM_SPHERE,
+            size,
+            pos,
+            mat,
+            rgba,
+        )
+        scene.ngeom += 1
+
+
 def ball_state_from_data(data: mujoco.MjData) -> BallState:
     return BallState(
         position=Vec3(*data.qpos[0:3].tolist()),
@@ -246,15 +339,23 @@ def ball_state_from_data(data: mujoco.MjData) -> BallState:
     )
 
 
-def robot_state_from_data(data: mujoco.MjData) -> RobotState:
-    paddle_site = data.site("paddle_center")
-    return RobotState(position=Vec3(*paddle_site.xpos.tolist()))
+def robot_state_from_values(
+    paddle_pos: np.ndarray,
+    paddle_vel: np.ndarray,
+    paddle_normal: np.ndarray,
+) -> RobotState:
+    return RobotState(
+        paddle_position=Vec3(*paddle_pos.tolist()),
+        paddle_velocity=Vec3(*paddle_vel.tolist()),
+        paddle_normal=Vec3(*paddle_normal.tolist()),
+    )
 
 
-def paddle_command_default() -> PaddleCommand:
-    return PaddleCommand(
-        target_pos=np.array([1.4, 0.0, 1.0], dtype=np.float64),
-        target_velocity=np.array([0.0, 0.0, 0.0], dtype=np.float64),
+def paddle_target_default() -> PaddleTarget:
+    return PaddleTarget(
+        position=np.array([1.4, 0.0, 1.0], dtype=np.float64),
+        velocity=np.zeros(3, dtype=np.float64),
+        normal=np.array([-1.0, 0.0, 0.0], dtype=np.float64),
     )
 
 
@@ -275,9 +376,10 @@ def paddle_state(data: mujoco.MjData, previous_pos: Optional[np.ndarray], dt: fl
     return pos, vel, normal
 
 
-def apply_simple_ball_bounce(data: mujoco.MjData) -> None:
+def apply_simple_ball_bounce(data: mujoco.MjData) -> Optional[float]:
     pos = np.array(data.qpos[0:3], dtype=np.float64)
     vel = np.array(data.qvel[0:3], dtype=np.float64)
+    table_bounce_x = None
 
     if pos[2] < 0.02 and vel[2] < 0.0:
         pos[2] = 0.02
@@ -285,53 +387,114 @@ def apply_simple_ball_bounce(data: mujoco.MjData) -> None:
         vel[0] *= 0.98
         vel[1] *= 0.98
 
-    table_top = 0.76 + 0.02 + 0.02
-    on_table = abs(pos[0]) <= 1.37 and abs(pos[1]) <= 0.76
-    if on_table and pos[2] <= table_top and vel[2] < 0.0:
-        pos[2] = table_top
+    on_table = abs(pos[0]) <= TABLE_HALF_LENGTH_X and abs(pos[1]) <= TABLE_HALF_WIDTH_Y
+    if on_table and pos[2] <= TABLE_TOP_Z and vel[2] < 0.0:
+        pos[2] = TABLE_TOP_Z
+        table_bounce_x = float(pos[0])
         vel[0] *= 0.92
         vel[1] *= 0.97
         vel[2] = -vel[2] * 0.88
 
     data.qpos[0:3] = pos
     data.qvel[0:3] = clamp(vel, 18.0)
+    return table_bounce_x
 
 
-def maybe_reset_ball(data: mujoco.MjData, rng: np.random.Generator, cfg: ServeConfig) -> None:
+def maybe_reset_ball(data: mujoco.MjData, rng: np.random.Generator, cfg: ServeConfig) -> bool:
     pos = data.qpos[0:3]
     vel = data.qvel[0:3]
     if pos[2] < -0.2 or abs(pos[0]) > 3.0 or abs(pos[1]) > 2.0 or np.linalg.norm(vel) < 0.2:
         reset_ball(data, rng, cfg)
+        return True
+    return False
 
 
-def parse_command(command: Optional[dict]) -> Optional[PaddleCommand]:
-    if not command:
-        return None
-    payload = command.get("payload", {})
-    if "RobotCommand" in payload:
-        payload = payload["RobotCommand"]
-    target = payload.get("target_hit", {})
-    target_velocity = payload.get("target_velocity", {})
-    if not isinstance(target, dict):
-        return None
-    x = float(target.get("x", 1.4))
-    y = float(target.get("y", 0.0))
-    z = float(target.get("z", 1.0))
-    vx = float(target_velocity.get("x", 0.0)) if isinstance(target_velocity, dict) else 0.0
-    vy = float(target_velocity.get("y", 0.0)) if isinstance(target_velocity, dict) else 0.0
-    vz = float(target_velocity.get("z", 0.0)) if isinstance(target_velocity, dict) else 0.0
-    return PaddleCommand(
-        target_pos=np.array([x, y, z], dtype=np.float64),
-        target_velocity=np.array([vx, vy, vz], dtype=np.float64),
+def vec3_from_payload(payload: object, default: np.ndarray) -> np.ndarray:
+    if not isinstance(payload, dict):
+        return default.copy()
+    return np.array(
+        [
+            float(payload.get("x", default[0])),
+            float(payload.get("y", default[1])),
+            float(payload.get("z", default[2])),
+        ],
+        dtype=np.float64,
     )
 
 
-def apply_paddle_pose(data: mujoco.MjData, paddle_cmd: PaddleCommand) -> None:
+def normalize_or_default(vec: np.ndarray, default: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1.0e-6:
+        return default.copy()
+    return vec / norm
+
+
+def parse_motion(message: Optional[dict]) -> Optional[PaddleMotion]:
+    if not message:
+        return None
+    payload = message.get("payload", {})
+    if "RobotMotion" in payload:
+        payload = payload["RobotMotion"]
+    if not isinstance(payload, dict):
+        return None
+    waypoints_payload = payload.get("waypoints", [])
+    if not isinstance(waypoints_payload, list) or not waypoints_payload:
+        return None
+
+    waypoints = []
+    for item in waypoints_payload:
+        if not isinstance(item, dict):
+            continue
+        position = vec3_from_payload(item.get("position"), np.array([1.4, 0.0, 1.0]))
+        velocity = vec3_from_payload(item.get("velocity"), np.zeros(3))
+        normal = normalize_or_default(
+            vec3_from_payload(item.get("normal"), np.array([-1.0, 0.0, 0.0])),
+            np.array([-1.0, 0.0, 0.0]),
+        )
+        timestamp_ms = int(item.get("timestamp_ms", 0))
+        waypoints.append(PaddleWaypoint(position, velocity, normal, timestamp_ms))
+
+    if not waypoints:
+        return None
+    waypoints.sort(key=lambda waypoint: waypoint.timestamp_ms)
+    return PaddleMotion(action=str(payload.get("action", "Stay")), waypoints=waypoints)
+
+
+def sample_motion(motion: Optional[PaddleMotion], timestamp_ms: int) -> PaddleTarget:
+    default = paddle_target_default()
+    if motion is None or not motion.waypoints:
+        return default
+
+    first = motion.waypoints[0]
+    if timestamp_ms <= first.timestamp_ms:
+        return PaddleTarget(first.position.copy(), first.velocity.copy(), first.normal.copy())
+
+    for left, right in zip(motion.waypoints, motion.waypoints[1:]):
+        if left.timestamp_ms <= timestamp_ms <= right.timestamp_ms:
+            duration = max(right.timestamp_ms - left.timestamp_ms, 1)
+            alpha = (timestamp_ms - left.timestamp_ms) / duration
+            position = (1.0 - alpha) * left.position + alpha * right.position
+            velocity = (1.0 - alpha) * left.velocity + alpha * right.velocity
+            normal = normalize_or_default(
+                (1.0 - alpha) * left.normal + alpha * right.normal,
+                default.normal,
+            )
+            return PaddleTarget(position, velocity, normal)
+
+    last = motion.waypoints[-1]
+    return PaddleTarget(last.position.copy(), last.velocity.copy(), last.normal.copy())
+
+
+def apply_paddle_pose(data: mujoco.MjData, paddle_target: PaddleTarget) -> None:
     body_id = mujoco.mj_name2id(data.model, mujoco.mjtObj.mjOBJ_BODY, "paddle")
     mocap_id = data.model.body_mocapid[body_id]
     if mocap_id >= 0:
-        data.mocap_pos[mocap_id] = paddle_cmd.target_pos
-        data.mocap_quat[mocap_id] = paddle_fixed_quat_wxyz()
+        rotation = paddle_rotation_matrix_from_normal(paddle_target.normal)
+        data.mocap_pos[mocap_id] = paddle_body_pos_from_center(
+            paddle_target.position,
+            paddle_target.normal,
+        )
+        data.mocap_quat[mocap_id] = quat_wxyz_from_rotation_matrix(rotation)
 
 
 def apply_paddle_bounce(
@@ -392,7 +555,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ball-pub", default=DEFAULT_ENDPOINT_BALL)
     parser.add_argument("--robot-pub", default=DEFAULT_ENDPOINT_ROBOT)
-    parser.add_argument("--command-sub", default=DEFAULT_ENDPOINT_COMMAND)
+    parser.add_argument("--motion-sub", default=DEFAULT_ENDPOINT_MOTION)
+    parser.add_argument("--command-sub", default=DEFAULT_ENDPOINT_COMMAND, help=argparse.SUPPRESS)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--no-zmq", action="store_true")
     parser.add_argument("--serve-mode", choices=["fixed", "random"], default="random")
@@ -433,16 +597,16 @@ def main() -> None:
     if args.no_zmq:
         ball_pub = None
         robot_pub = None
-        command_sub = None
+        motion_sub = None
     else:
         context = make_context()
         ball_pub = context.socket(zmq.PUB)
         ball_pub.bind(args.ball_pub)
         robot_pub = context.socket(zmq.PUB)
         robot_pub.bind(args.robot_pub)
-        command_sub = context.socket(zmq.SUB)
-        command_sub.connect(args.command_sub)
-        command_sub.subscribe(b"")
+        motion_sub = context.socket(zmq.SUB)
+        motion_sub.connect(args.motion_sub)
+        motion_sub.subscribe(b"")
 
     seq_ball = 0
     seq_robot = 0
@@ -452,7 +616,10 @@ def main() -> None:
     last_paddle_hit_time = -10.0
     previous_paddle_pos: Optional[np.ndarray] = None
     paddle_can_hit = True
-    paddle_cmd = paddle_command_default()
+    waiting_return_landing = False
+    active_motion: Optional[PaddleMotion] = None
+    stats = ReturnStats(serves=1)
+    ball_trail: deque[np.ndarray] = deque(maxlen=TRAIL_LENGTH)
 
     viewer_ctx = mujoco.viewer.launch_passive(model, data) if not args.headless else None
     if viewer_ctx is not None:
@@ -460,13 +627,21 @@ def main() -> None:
     try:
         while True:
             step_start = time.time()
-            if command_sub is not None:
-                command = read_command(command_sub)
-                parsed = parse_command(command)
+            if motion_sub is not None:
+                motion_message = read_latest_json(motion_sub)
+                parsed = parse_motion(motion_message)
                 if parsed is not None:
-                    paddle_cmd = parsed
+                    if parsed.waypoints[-1].timestamp_ms >= now_ms():
+                        active_motion = parsed
+                        print(
+                            f"new motion: action={parsed.action} waypoints={len(parsed.waypoints)} "
+                            f"final_t={parsed.waypoints[-1].timestamp_ms}"
+                        )
+                    else:
+                        print("drop expired motion")
 
-            apply_paddle_pose(data, paddle_cmd)
+            paddle_target = sample_motion(active_motion, now_ms())
+            apply_paddle_pose(data, paddle_target)
             mujoco.mj_forward(model, data)
             paddle_pos, paddle_vel, paddle_normal = paddle_state(
                 data, previous_paddle_pos, model.opt.timestep
@@ -474,7 +649,7 @@ def main() -> None:
             previous_paddle_pos = paddle_pos.copy()
 
             mujoco.mj_step(model, data)
-            apply_simple_ball_bounce(data)
+            table_bounce_x = apply_simple_ball_bounce(data)
             last_paddle_hit_time, bounce_debug, paddle_can_hit = apply_paddle_bounce(
                 data,
                 paddle_pos,
@@ -484,12 +659,27 @@ def main() -> None:
                 float(data.time),
                 paddle_can_hit,
             )
+            if bounce_debug is not None and bounce_debug.startswith("HIT:"):
+                stats.paddle_hits += 1
+                waiting_return_landing = True
+            if waiting_return_landing and table_bounce_x is not None and table_bounce_x < 0.0:
+                stats.successful_returns += 1
+                waiting_return_landing = False
+                print(
+                    f"SUCCESS return: {stats.successful_returns}/{stats.paddle_hits} "
+                    f"(serves={stats.serves})"
+                )
             pre_reset_pos = np.array(data.qpos[0:3], copy=True)
-            maybe_reset_ball(data, rng, serve_cfg)
+            did_reset = maybe_reset_ball(data, rng, serve_cfg)
+            if did_reset:
+                stats.serves += 1
+                waiting_return_landing = False
+                active_motion = None
+                ball_trail.clear()
             mujoco.mj_forward(model, data)
 
             ball = ball_state_from_data(data)
-            robot = robot_state_from_data(data)
+            robot = robot_state_from_values(paddle_pos, paddle_vel, paddle_normal)
             if ball_pub is not None:
                 publish_json(
                     ball_pub,
@@ -510,20 +700,29 @@ def main() -> None:
                     envelope(
                         "robot/state",
                         seq_robot,
-                        {"RobotState": {"position": robot.position.to_dict()}},
+                        {
+                            "RobotState": {
+                                "paddle_position": robot.paddle_position.to_dict(),
+                                "paddle_velocity": robot.paddle_velocity.to_dict(),
+                                "paddle_normal": robot.paddle_normal.to_dict(),
+                            }
+                        },
                     ),
                 )
             seq_ball += 1
             seq_robot += 1
 
             if viewer_ctx is not None:
+                ball_trail.append(np.array(data.qpos[0:3], dtype=np.float64))
+                draw_ball_trail(viewer_ctx, ball_trail)
                 viewer_ctx.sync()
 
             now = time.time()
             if now - last_log > 1.0:
                 print(
                     f"ball pos=({ball.position.x:.3f}, {ball.position.y:.3f}, {ball.position.z:.3f}) "
-                    f"vel=({ball.velocity.x:.3f}, {ball.velocity.y:.3f}, {ball.velocity.z:.3f})"
+                    f"vel=({ball.velocity.x:.3f}, {ball.velocity.y:.3f}, {ball.velocity.z:.3f}) "
+                    f"returns={stats.successful_returns}/{stats.paddle_hits} serves={stats.serves}"
                 )
                 last_log = now
             if now - last_serve_log > 0.2 and np.linalg.norm(pre_reset_pos - data.qpos[0:3]) > 0.5:

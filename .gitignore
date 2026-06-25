@@ -1,0 +1,18 @@
+# Rust build output
+/tthub/target/
+/tthub/sessions/
+
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local/editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Backup of the original nested tthub Git repository.
+/.tthub-git-backup/
+AGENTS.md

@@ -104,13 +104,7 @@ fn search_best_hit(incoming: &Vec3, hit_position: &Vec3, landing_target: &Vec3) 
                         }
 
                         let landing = predict_landing(hit_position, &outgoing, landing_target.z);
-                        let score = score_candidate(
-                            &paddle_velocity,
-                            &normal,
-                            &outgoing,
-                            landing.as_ref(),
-                            landing_target,
-                        );
+                        let score = score_candidate(&outgoing, landing.as_ref(), landing_target);
                         let candidate = HitCandidate {
                             paddle_velocity,
                             paddle_normal: normal.clone(),
@@ -190,26 +184,18 @@ fn predict_landing(hit_position: &Vec3, velocity: &Vec3, landing_z: f64) -> Opti
     })
 }
 
-fn score_candidate(
-    paddle_velocity: &Vec3,
-    paddle_normal: &Vec3,
-    outgoing: &Vec3,
-    landing: Option<&Vec3>,
-    target: &Vec3,
-) -> f64 {
+fn score_candidate(outgoing: &Vec3, landing: Option<&Vec3>, target: &Vec3) -> f64 {
     let Some(landing) = landing else {
         return 1_000_000.0;
     };
 
     let landing_error = landing.sub(target).norm();
-    let speed_penalty = 0.03 * paddle_velocity.norm();
     let lift_penalty = if outgoing.z > 3.0 {
         0.5 * (outgoing.z - 3.0)
     } else {
         0.0
     };
-    let normal_tilt_penalty = 0.2 * (paddle_normal.y.abs() + paddle_normal.z.abs());
-    landing_error + speed_penalty + lift_penalty + normal_tilt_penalty
+    landing_error + lift_penalty
 }
 
 fn limit_norm(vec: &Vec3, max_norm: f64) -> Vec3 {

@@ -141,11 +141,15 @@ def make_model() -> mujoco.MjModel:
       <compiler angle="degree" coordinate="local" meshdir="{PADDLE_MESH_DIR}"/>
       <option timestep="0.005" gravity="0 0 -9.81"/>
       <asset>
-        <material name="paddle_material" rgba="0.14 0.14 0.16 1"/>
+        <material name="paddle_material" rgba="1 1 1 1"/>
         <mesh name="pingpang_Link" file="pingpang_Link.STL"/>
+        <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+        <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+                 markrgb="0.8 0.8 0.8" width="300" height="300"/>
+        <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
       </asset>
       <worldbody>
-        <geom name="floor" type="plane" size="3 3 0.01" rgba="0.2 0.2 0.2 1"/>
+        <geom name="floor" type="plane" size="3 3 0.01" material="groundplane"/>
         <geom name="table" type="box" pos="0 0 0.76" size="1.37 0.76 0.02" rgba="0.1 0.3 0.7 1"/>
         <geom name="net" type="box" pos="0 0 0.835" size="0.012 0.78 0.075" rgba="0.9 0.9 0.9 0.5"/>
         <body name="ball" pos="-0.8 0 1.15">

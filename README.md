@@ -10,6 +10,16 @@ python_sim ball/state -> tthub predict -> policy -> planner -> python_sim robot/
 
 The project is meant to be easy to run locally and inspect from the terminal. The Python simulator publishes ball and paddle state, while the Rust crate predicts the hit point, chooses a return action, plans paddle waypoints, and monitors the message streams.
 
+## Demo
+
+Without policy:
+
+![Demo without policy](media/demo_no_policy.gif)
+
+With Rust prediction, policy, and motion planning:
+
+![Demo with policy](media/demo_policy.gif)
+
 ## Repository Layout
 
 ```text
@@ -42,6 +52,12 @@ Terminal 1: start the simulator.
 
 ```bash
 python3 python_sim/pingpong_sim.py
+```
+
+On macOS, MuJoCo's interactive viewer may need to be launched with `mjpython`:
+
+```bash
+mjpython python_sim/pingpong_sim.py
 ```
 
 Terminal 2: predict ball arrivals at the hit plane.
@@ -81,6 +97,8 @@ Run the simulator without graphics or networking:
 ```bash
 python3 python_sim/pingpong_sim.py --headless --no-zmq
 ```
+
+Headless mode does not open the MuJoCo viewer, so `python3` is usually enough on macOS.
 
 Record all message streams:
 
